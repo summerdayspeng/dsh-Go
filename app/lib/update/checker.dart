@@ -56,7 +56,10 @@ class UpdateChecker {
 
   static const _timeout = Duration(seconds: 12);
 
-  Future<CheckResult> check({String? preferred}) async {
+  /// With [ensureHap], a HarmonyOS build also asks the GitHub API when the
+  /// manifests answered with a release that carries no HAP: the attached
+  /// `update.json` need not list one, while the release asset does.
+  Future<CheckResult> check({String? preferred, bool ensureHap = false}) async {
     final endpoints = sources.metadataEndpoints(preferred: preferred);
     final attempts = <(String, CheckFailure)>[];
     CheckFound? latest;
@@ -66,6 +69,11 @@ class UpdateChecker {
         case ReleaseInfo release:
           if (latest == null || release.version.isNewerThan(latest!.release.version)) {
             latest = CheckFound(release, endpoint);
+          } else if (release.version.compareTo(latest!.release.version) == 0 &&
+              latest!.release.hap == null &&
+              release.hap != null) {
+            // Same release from another source: keep the one that names the HAP.
+            latest = CheckFound(latest!.release.withHap(release.hap!), latest!.endpoint);
           }
         case CheckFailure failure:
           attempts.add((endpoint.id, failure));
@@ -82,7 +90,10 @@ class UpdateChecker {
     // The API and the direct GitHub manifest point to the same release. Only
     // spend API quota when GitHub's manifest was unavailable.
     final githubAnswered = official.indexWhere((e) => e.mirrorId == UpdateMirror.github.id);
-    if (githubAnswered < 0 || results[githubAnswered] is! ReleaseInfo) {
+    final githubRelease = githubAnswered < 0 ? null : results[githubAnswered];
+    if (githubAnswered < 0 ||
+        githubRelease is! ReleaseInfo ||
+        (ensureHap && latest?.release.hap == null && githubRelease.hap == null)) {
       for (final endpoint in endpoints.where((e) => e.kind == EndpointKind.githubApi)) {
         collect(endpoint, await _try(endpoint));
       }

@@ -89,6 +89,7 @@ class AppUpdateState {
     this.loaded = false,
     this.installable = true,
     this.noticeOnly = false,
+    this.hapUpdate = false,
     this.autoCheck = true,
     this.flavor,
     this.check = UpdateCheckPhase.idle,
@@ -119,6 +120,10 @@ class AppUpdateState {
 
   /// HarmonyOS checks the feed and offers a release page, never an APK.
   final bool noticeOnly;
+
+  /// A HarmonyOS offer whose release ships a HAP: the install path is the HAP
+  /// download and the system installer, not a release page.
+  final bool hapUpdate;
   bool get checkable => installable || noticeOnly;
 
   /// The notice can open only a real web page, without embedded credentials.
@@ -176,11 +181,12 @@ class AppUpdateState {
   /// The same release from another source counts: the API's `1.2.0` is the manifest's
   /// `1.2.0+N` ([AppVersion.compareTo] reads builds only when both have one).
   bool get isSkipped => latest != null && AppVersion.tryParse(skippedVersion)?.compareTo(latest!.version) == 0;
-  ReleaseAsset? get asset => noticeOnly ? null : latest?.apkFor(flavor);
+  ReleaseAsset? get asset => noticeOnly ? null : (hapUpdate ? latest?.hap : latest?.apkFor(flavor));
 
   /// What a download fetches in place of [asset]: the patch from the installed
-  /// APK, unless one already failed for this release.
+  /// APK, unless one already failed for this release. HAPs are never patched.
   ReleasePatch? get patch {
+    if (hapUpdate) return null;
     final latest = this.latest;
     if (latest == null || asset == null || latest.version.toString() == patchFailedVersion) return null;
     return latest.patchFor(flavor, installedSha256);
@@ -200,6 +206,7 @@ class AppUpdateState {
     bool? loaded,
     bool? installable,
     bool? noticeOnly,
+    bool? hapUpdate,
     bool? autoCheck,
     AppVersion? current,
     ApkFlavor? flavor,
@@ -225,6 +232,7 @@ class AppUpdateState {
     loaded: loaded ?? this.loaded,
     installable: installable ?? this.installable,
     noticeOnly: noticeOnly ?? this.noticeOnly,
+    hapUpdate: hapUpdate ?? this.hapUpdate,
     autoCheck: autoCheck ?? this.autoCheck,
     current: current ?? this.current,
     flavor: flavor ?? this.flavor,
@@ -341,7 +349,13 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   /// build and ABI once the native side said them.
   String _userAgent = updaterUserAgent(version: AppInfo.version.split('+').first);
 
-  bool get _noticeOnly => ref.read(operatingSystemProvider) == 'ohos';
+  bool get _ohos => ref.read(operatingSystemProvider) == 'ohos';
+
+  /// HarmonyOS without a HAP in the offer: only a release page can be offered.
+  bool get _noticeOnly => _ohos && !state.hapUpdate;
+
+  /// HarmonyOS with a HAP in the offer: download it and hand it to the system.
+  bool get _hapUpdate => state.hapUpdate;
 
   UpdateInstaller get _installer => ref.read(updateInstallerProvider);
   PrivilegedInstaller get _privileged => ref.read(privilegedInstallerProvider);
@@ -352,7 +366,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   AppUpdateState build() {
     ref.onDispose(() => _cancel?.cancel());
     _loading = _load();
-    if (_noticeOnly) {
+    if (_ohos) {
       return AppUpdateState(
         current: AppVersion.tryParse(AppInfo.version) ?? const AppVersion(0, 0, 0),
         installable: false,
@@ -372,7 +386,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
     } catch (_) {
       return; // No preferences (widget tests): stay unloaded, nothing automatic.
     }
-    if (_noticeOnly) {
+    if (_ohos) {
       await _loadNotice(prefs);
       return;
     }
@@ -566,10 +580,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
     final latest = cached != null && cached.version.isNewerThan(current) ? cached : null;
     if (latest == null) unawaited(prefs.remove(_latestKey));
     final checked = prefs.getInt(_checkedKey);
+    // A cached offer with a HAP is installable in-app; without one the release
+    // page is still all that can be offered.
+    final hap = latest?.hap != null;
     state = state.copyWith(
       loaded: true,
-      installable: false,
-      noticeOnly: true,
+      installable: hap,
+      noticeOnly: !hap,
+      hapUpdate: hap,
       current: current,
       autoCheck: prefs.getBool(_autoKey) ?? true,
       skippedVersion: () => prefs.getString(_skippedKey),
@@ -589,7 +607,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   /// Hashes the installed APK when the offer has patches for this device, so
   /// the sheet can tell which applies (and say its size).
   Future<void> _hashIfPatched() async {
-    if (_noticeOnly) return;
+    if (_noticeOnly || _ohos) return;
     if (state.latest?.patches[state.flavor]?.isNotEmpty ?? false) await _installedSha256();
   }
 
@@ -655,7 +673,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
     final prefs = _prefs;
     final now = _now();
     final checker = UpdateChecker(http: _http, sources: ref.read(updateSourcesProvider), userAgent: _userAgent);
-    final result = await checker.check(preferred: prefs?.getString(_endpointKey));
+    final result = await checker.check(preferred: prefs?.getString(_endpointKey), ensureHap: _ohos);
     if (!ref.mounted) return UpdateCheckPhase.idle;
     unawaited(prefs?.setInt(_attemptKey, now.millisecondsSinceEpoch));
     switch (result) {
@@ -681,6 +699,10 @@ class AppUpdateController extends Notifier<AppUpdateState> {
           unawaited(prefs?.remove(_latestKey));
         }
         if (changed) _apk = null;
+        if (_ohos) {
+          final hap = offer?.hap != null;
+          state = state.copyWith(installable: hap, noticeOnly: !hap, hapUpdate: hap);
+        }
         state = state.copyWith(
           check: offer != null ? UpdateCheckPhase.available : UpdateCheckPhase.upToDate,
           latest: () => offer,
@@ -707,6 +729,15 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   _Answer _compare(ReleaseInfo? a, ReleaseInfo? b) {
     if (a == null || b == null) return a == null && b == null ? _Answer.same : _Answer.changed;
     if (a.version.toString() != b.version.toString()) return _Answer.changed;
+    if (_ohos) {
+      final x = a.hap;
+      final y = b.hap;
+      // A release that gained or lost its HAP is a different offer.
+      if (x == null || y == null) return x == null && y == null ? _Answer.same : _Answer.changed;
+      if (x.name != y.name) return _Answer.changed;
+      if (x.sha256 != null && y.sha256 != null && x.sha256 != y.sha256) return _Answer.conflict;
+      return _Answer.same;
+    }
     final x = a.apkFor(state.flavor);
     final y = b.apkFor(state.flavor);
     if (x == null || y == null) return x == null && y == null ? _Answer.same : _Answer.changed;
@@ -718,9 +749,11 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   /// [offer] (the same APK as on screen) with the digest on screen when it
   /// names none itself.
   ReleaseInfo? _keepDigest(ReleaseInfo? offer) {
-    final flavor = state.flavor;
     final known = state.asset?.sha256;
-    if (offer == null || flavor == null || known == null || offer.apkFor(flavor)?.sha256 != null) return offer;
+    if (offer == null || known == null) return offer;
+    if (_ohos) return offer.hap?.sha256 != null ? offer : offer.withHapSha256(known);
+    final flavor = state.flavor;
+    if (flavor == null || offer.apkFor(flavor)?.sha256 != null) return offer;
     return offer.withApkSha256(flavor, known);
   }
 
@@ -756,10 +789,17 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   /// names another digest for this file, or is no longer this file.
   bool _pin(AppVersion version, String asset, String sha256) {
     final latest = state.latest;
-    final flavor = state.flavor;
-    if (latest == null || flavor == null || !_offers(state, version, asset)) return false;
+    if (latest == null || !_offers(state, version, asset)) return false;
     final named = state.asset!.sha256;
     if (named != null) return named == sha256;
+    if (_ohos) {
+      final pinned = latest.withHapSha256(sha256);
+      state = state.copyWith(latest: () => pinned);
+      unawaited(_prefs?.setString(_latestKey, jsonEncode(pinned.toManifestJson())));
+      return true;
+    }
+    final flavor = state.flavor;
+    if (flavor == null) return false;
     final pinned = latest.withApkSha256(flavor, sha256);
     state = state.copyWith(latest: () => pinned);
     unawaited(_prefs?.setString(_latestKey, jsonEncode(pinned.toManifestJson())));
@@ -993,7 +1033,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
       return await files.saveToDownloads(
         apk.file.path,
         name: apk.asset,
-        mime: 'application/vnd.android.package-archive',
+        mime: _hapUpdate ? 'application/vnd.harmonyos.package' : 'application/vnd.android.package-archive',
       );
     } catch (_) {
       // FilesChannel: `missing` (gone from the cache) or a refused save.

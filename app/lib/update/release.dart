@@ -28,6 +28,13 @@ String apkAssetName(AppVersion version, ApkFlavor flavor) => 'dsh-go-${version.n
 
 final _apkAssetPattern = RegExp(r'^dsh-go-(.+)-(arm64|x64)\.apk$');
 
+/// File name of the HarmonyOS HAP for [version]:
+/// `dsh-go-1.2.0-ohos-unsigned.hap` (the name the release script uses).
+String hapAssetName(AppVersion version) => 'dsh-go-${version.name}-ohos-unsigned.hap';
+
+/// A HAP asset: any `*.hap`, preferring a name that says `ohos`.
+final _hapAssetPattern = RegExp(r'\.hap$', caseSensitive: false);
+
 /// What a manifest may name a file: it becomes a path in the download
 /// directory, so nothing that climbs out of it.
 final _fileName = RegExp(r'^[0-9A-Za-z][0-9A-Za-z._+-]*$');
@@ -110,11 +117,17 @@ class ReleaseInfo {
     this.pageUrl,
     this.checksumsUrl,
     this.patches = const {},
+    this.hap,
   });
 
   final AppVersion version;
   final String tag;
   final Map<ApkFlavor, ReleaseAsset> apks;
+
+  /// The HarmonyOS HAP attached to this release, when it has one. Its presence
+  /// is what lets a HarmonyOS build install in-app instead of only linking to
+  /// the release page.
+  final ReleaseAsset? hap;
 
   /// Markdown.
   final String notes;
@@ -154,6 +167,41 @@ class ReleaseInfo {
       pageUrl: pageUrl,
       checksumsUrl: checksumsUrl,
       patches: patches,
+      hap: hap,
+    );
+  }
+
+  /// This release with [hap] as its HAP (another source named it).
+  ReleaseInfo withHap(ReleaseAsset hap) => ReleaseInfo(
+    version: version,
+    tag: tag,
+    apks: apks,
+    notes: notes,
+    notesByLocale: notesByLocale,
+    title: title,
+    publishedAt: publishedAt,
+    pageUrl: pageUrl,
+    checksumsUrl: checksumsUrl,
+    patches: patches,
+    hap: hap,
+  );
+
+  /// This release with its HAP under [sha256], or unchanged when it has none.
+  ReleaseInfo withHapSha256(String sha256) {
+    final hap = this.hap;
+    if (hap == null || hap.sha256 == sha256) return this;
+    return ReleaseInfo(
+      version: version,
+      tag: tag,
+      apks: apks,
+      notes: notes,
+      notesByLocale: notesByLocale,
+      title: title,
+      publishedAt: publishedAt,
+      pageUrl: pageUrl,
+      checksumsUrl: checksumsUrl,
+      patches: patches,
+      hap: hap.withSha256(sha256),
     );
   }
 
@@ -172,6 +220,8 @@ class ReleaseInfo {
       for (final MapEntry(key: flavor, value: asset) in apks.entries)
         flavor.name: {'name': asset.name, 'url': asset.url.toString(), 'size': ?asset.size, 'sha256': ?asset.sha256},
     },
+    if (hap case final h?)
+      'hap': {'name': h.name, 'url': h.url.toString(), 'size': ?h.size, 'sha256': ?h.sha256},
     if (patches.isNotEmpty)
       'patches': {
         for (final MapEntry(key: flavor, value: list) in patches.entries)
@@ -198,6 +248,7 @@ ReleaseInfo parseGithubRelease(Object? json) {
   final version = tag is String ? AppVersion.tryParse(tag) : null;
   if (version == null) throw FormatException('unrecognised tag: $tag');
   final apks = <ApkFlavor, ReleaseAsset>{};
+  ReleaseAsset? hap;
   Uri? checksums;
   for (final asset in (json['assets'] as List?)?.whereType<Map>() ?? const <Map>[]) {
     final name = asset['name'];
@@ -205,6 +256,19 @@ ReleaseInfo parseGithubRelease(Object? json) {
     if (name is! String || url == null || !url.hasScheme) continue;
     if (name == checksumsName) {
       checksums = url;
+      continue;
+    }
+    if (_hapAssetPattern.hasMatch(name)) {
+      final candidate = ReleaseAsset(
+        name: name,
+        url: url,
+        size: (asset['size'] as num?)?.toInt(),
+        sha256: normalizeSha256(asset['digest']),
+      );
+      // Prefer a name that says ohos; otherwise keep the first `.hap`.
+      if (hap == null || (name.toLowerCase().contains('ohos') && !hap.name.toLowerCase().contains('ohos'))) {
+        hap = candidate;
+      }
       continue;
     }
     final match = _apkAssetPattern.firstMatch(name);
@@ -228,6 +292,7 @@ ReleaseInfo parseGithubRelease(Object? json) {
     publishedAt: DateTime.tryParse(json['published_at'] as String? ?? ''),
     pageUrl: Uri.tryParse(json['html_url'] as String? ?? ''),
     checksumsUrl: checksums,
+    hap: hap,
   );
 }
 
@@ -260,11 +325,37 @@ ReleaseInfo parseUpdateManifest(Object? json, {Uri? base}) {
       );
     }
   }
+  ReleaseAsset? hap;
+  ReleaseAsset? readHap(Object? value) {
+    if (value is! Map) return null;
+    final name = value['name'] as String? ?? hapAssetName(version);
+    final raw = value['url'] as String?;
+    final url = raw == null ? githubReleaseAsset(tag, name) : (base?.resolve(raw) ?? Uri.tryParse(raw));
+    if (url == null || !url.hasScheme || !_fileName.hasMatch(name) || !_hapAssetPattern.hasMatch(name)) return null;
+    return ReleaseAsset(
+      name: name,
+      url: url,
+      size: (value['size'] as num?)?.toInt(),
+      sha256: normalizeSha256(value['sha256']),
+    );
+  }
+
+  hap = readHap(json['hap']);
+  if (hap == null && assets is Map) {
+    hap = readHap(assets['ohos']) ?? readHap(assets['hap']);
+    if (hap == null) {
+      for (final value in assets.values) {
+        hap = readHap(value);
+        if (hap != null) break;
+      }
+    }
+  }
   final page = json['page'] as String?;
   return ReleaseInfo(
     version: version,
     tag: tag,
     apks: apks,
+    hap: hap,
     notes: json['notes'] as String? ?? '',
     notesByLocale: {
       if (json['notesByLocale'] case final Map<String, Object?> byLocale)
